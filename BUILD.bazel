@@ -1,0 +1,36 @@
+load("@io_bazel_rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+
+go_binary(
+    name = "searchd",
+    srcs = ["cmd/searchd/main.go"],
+    deps = [
+        "//internal/cache",
+        "//internal/index",
+        "//internal/ingestion",
+        "//internal/observability",
+        "//internal/ranking",
+        "//internal/retrieval",
+        "//proto/search:search_go_proto",
+        "@org_golang_google_grpc//:go_default_library",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "ranking_test",
+    srcs = ["internal/ranking/hybrid_test.go"],
+    deps = [
+        "//internal/ranking",
+        "@com_github_stretchr_testify//assert",
+        "@com_github_stretchr_testify//require",
+    ],
+)
+
+go_test(
+    name = "retrieval_test",
+    srcs = ["internal/retrieval/retriever_test.go"],
+    deps = [
+        "//internal/retrieval",
+        "@com_github_stretchr_testify//assert",
+    ],
+)
