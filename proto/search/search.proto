@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package search;
+
+option go_package = "github.com/dash-evals/universal-search/proto/search";
+
+// SearchService serves search queries from the Dash agent and web/mobile clients.
+service SearchService {
+  // Query executes a search and returns ranked results.
+  rpc Query(SearchRequest) returns (SearchResponse);
+
+  // StreamQuery executes a search and streams results as they become available.
+  // Used for typeahead/autocomplete in the Dash UI.
+  rpc StreamQuery(SearchRequest) returns (stream SearchResult);
+
+  // Index sends a document to be indexed immediately (bypasses Kafka batch queue).
+  // Used for priority indexing of recently uploaded files (SEARCH-6).
+  rpc Index(IndexRequest) returns (IndexResponse);
+}
+
+message SearchRequest {
+  string query = 1;
+  string org_id = 2;
+  int32 top_k = 3;
+
+  // Optional filters
+  repeated string source_filter = 4;     // e.g., ["dropbox", "confluence"]
+  string author_filter = 5;
+  int64 created_after_unix = 6;
+
+  // If true, bypass the result cache and force a fresh search.
+  bool no_cache = 7;
+}
+
+message SearchResponse {
+  repeated SearchResult results = 1;
+  int32 total_hits = 2;
+  float latency_ms = 3;
+  bool cache_hit = 4;
+  string query_id = 5;
+}
+
+message SearchResult {
+  string document_id = 1;
+  string title = 2;
+  string snippet = 3;
+  string source = 4;
+  string url = 5;
+  float score = 6;
+  float bm25_score = 7;
+  float vector_score = 8;
+  DocumentMetadata metadata = 9;
+}
+
+message DocumentMetadata {
+  string author_email = 1;
+  string connector_id = 2;
+  int64 created_at_unix = 3;
+  int64 updated_at_unix = 4;
+  map<string, string> extra = 5;
+}
+
+message IndexRequest {
+  string document_id = 1;
+  string title = 2;
+  string content = 3;
+  string source = 4;
+  string connector_id = 5;
+  string org_id = 6;
+  string author_email = 7;
+  DocumentMetadata metadata = 8;
+
+  // If true, force an index refresh so the document is immediately searchable.
+  bool priority = 9;
+}
+
+message IndexResponse {
+  bool success = 1;
+  string error = 2;
+  float latency_ms = 3;
+}
