@@ -16,6 +16,11 @@
 // statistics. We normalize them to [0, 1] using min-max normalization across
 // the result set. Vector scores from FAISS are already cosine similarities
 // in [-1, 1], which we shift and scale to [0, 1].
+//
+// The NaN handling in normalizeMinMax was added in the SEARCH-1 fix — when
+// all BM25 scores in a result set are identical (common for single-result
+// queries), min == max and the division produces NaN, which propagated
+// through the scoring pipeline and caused inconsistent ranking.
 package ranking
 
 import (
@@ -102,6 +107,11 @@ func (h *HybridScorer) SetAlpha(alpha float64) {
 }
 
 // normalizeMinMax scales values to [0, 1] using min-max normalization.
+//
+// When all values are identical (min == max), every result gets a score of
+// 0.5 rather than NaN. This was the root cause of SEARCH-1 — single-result
+// queries or queries where all ES hits had the same score would produce NaN,
+// which propagated through the hybrid formula and caused sort instability.
 func normalizeMinMax(values []float64) []float64 {
 	if len(values) == 0 {
 		return nil
@@ -120,18 +130,39 @@ func normalizeMinMax(values []float64) []float64 {
 	normalized := make([]float64, len(values))
 	spread := maxVal - minVal
 
+	if spread == 0 || math.IsNaN(spread) {
+		for i := range normalized {
+			normalized[i] = 0.5
+		}
+		return normalized
+	}
+
 	for i, v := range values {
-		normalized[i] = (v - minVal) / spread
+		n := (v - minVal) / spread
+		if math.IsNaN(n) || math.IsInf(n, 0) {
+			normalized[i] = 0.0
+		} else {
+			normalized[i] = n
+		}
 	}
 	return normalized
 }
 
 // normalizeVector shifts cosine similarity scores from [-1, 1] to [0, 1].
+// Missing scores (0.0 from no vector match) are preserved as 0.0.
 func normalizeVector(values []float64) []float64 {
 	normalized := make([]float64, len(values))
 	for i, v := range values {
+		if v == 0 {
+			normalized[i] = 0.0
+			continue
+		}
 		n := (v + 1.0) / 2.0
-		normalized[i] = math.Max(0, math.Min(1, n))
+		if math.IsNaN(n) {
+			normalized[i] = 0.0
+		} else {
+			normalized[i] = math.Max(0, math.Min(1, n))
+		}
 	}
 	return normalized
 }
