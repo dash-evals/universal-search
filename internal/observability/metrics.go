@@ -1,9 +1,16 @@
-// Package observability provides Vortex2 metrics instrumentation for the
-// universal-search service.
+// Package observability provides Vortex2 metrics instrumentation and search
+// analytics event tracking for the universal-search service.
 //
 // Vortex2 is Dropbox's internal metrics pipeline (similar to Prometheus +
 // Grafana). We emit counters, histograms, and gauges for search latency,
 // throughput, cache hit rates, and ingestion lag.
+//
+// Search analytics (SEARCH-4):
+// In addition to operational metrics, we track per-query analytics events
+// that feed the search relevance dashboard. These events record what the
+// user searched for, which results were returned, and (when available)
+// which result the user clicked. This data is used by the ranking team
+// to evaluate scoring changes and tune the hybrid alpha parameter.
 package observability
 
 import (
@@ -32,27 +39,53 @@ type Metric struct {
 	Timestamp time.Time
 }
 
+// SearchAnalyticsEvent records a search query and its results for the
+// relevance dashboard. These events are batched and flushed to the
+// analytics pipeline every 10 seconds.
+type SearchAnalyticsEvent struct {
+	QueryID     string            `json:"query_id"`
+	Query       string            `json:"query"`
+	OrgID       string            `json:"org_id"`
+	ResultCount int               `json:"result_count"`
+	TopResultID string            `json:"top_result_id"`
+	TopScore    float64           `json:"top_score"`
+	LatencyMs   float64           `json:"latency_ms"`
+	CacheHit    bool              `json:"cache_hit"`
+	Backend     string            `json:"backend"` // "hybrid", "bm25_only", "vector_only"
+	Timestamp   time.Time         `json:"timestamp"`
+	Tags        map[string]string `json:"tags,omitempty"`
+}
+
 // Vortex2Sink abstracts the Vortex2 metrics backend for testing.
 type Vortex2Sink interface {
 	Emit(ctx context.Context, metrics []Metric) error
 }
 
-// MetricsCollector aggregates metrics and flushes them to Vortex2 at
-// regular intervals.
+// AnalyticsSink abstracts the analytics event pipeline.
+type AnalyticsSink interface {
+	Send(ctx context.Context, events []SearchAnalyticsEvent) error
+}
+
+// MetricsCollector aggregates metrics and analytics events, flushing them
+// to Vortex2 and the analytics pipeline at regular intervals.
 type MetricsCollector struct {
-	vortex Vortex2Sink
-	logger *zap.Logger
+	vortex    Vortex2Sink
+	analytics AnalyticsSink
+	logger    *zap.Logger
 
 	mu             sync.Mutex
 	pendingMetrics []Metric
+	pendingEvents  []SearchAnalyticsEvent
 }
 
-// NewMetricsCollector creates a new collector with the given sink.
-func NewMetricsCollector(vortex Vortex2Sink, logger *zap.Logger) *MetricsCollector {
+// NewMetricsCollector creates a new collector with the given sinks.
+func NewMetricsCollector(vortex Vortex2Sink, analytics AnalyticsSink, logger *zap.Logger) *MetricsCollector {
 	return &MetricsCollector{
 		vortex:         vortex,
+		analytics:      analytics,
 		logger:         logger,
 		pendingMetrics: make([]Metric, 0, 256),
+		pendingEvents:  make([]SearchAnalyticsEvent, 0, 64),
 	}
 }
 
@@ -93,27 +126,43 @@ func (mc *MetricsCollector) RecordCacheHitRate(hitRate float64) {
 	})
 }
 
-// Flush sends all pending metrics to Vortex2.
+// RecordSearchEvent tracks a search analytics event for the relevance dashboard.
+func (mc *MetricsCollector) RecordSearchEvent(event SearchAnalyticsEvent) {
+	event.Timestamp = time.Now()
+	mc.mu.Lock()
+	mc.pendingEvents = append(mc.pendingEvents, event)
+	mc.mu.Unlock()
+}
+
+// Flush sends all pending metrics and analytics events to their sinks.
 func (mc *MetricsCollector) Flush(ctx context.Context) error {
 	mc.mu.Lock()
 	metrics := mc.pendingMetrics
+	events := mc.pendingEvents
 	mc.pendingMetrics = make([]Metric, 0, 256)
+	mc.pendingEvents = make([]SearchAnalyticsEvent, 0, 64)
 	mc.mu.Unlock()
 
-	if len(metrics) == 0 {
-		return nil
+	if len(metrics) > 0 {
+		if err := mc.vortex.Emit(ctx, metrics); err != nil {
+			mc.logger.Error("vortex_flush_error", zap.Error(err), zap.Int("count", len(metrics)))
+			return err
+		}
+		mc.logger.Debug("metrics_flushed", zap.Int("count", len(metrics)))
 	}
 
-	if err := mc.vortex.Emit(ctx, metrics); err != nil {
-		mc.logger.Error("vortex_flush_error", zap.Error(err), zap.Int("count", len(metrics)))
-		return err
+	if len(events) > 0 {
+		if err := mc.analytics.Send(ctx, events); err != nil {
+			mc.logger.Error("analytics_flush_error", zap.Error(err), zap.Int("count", len(events)))
+			return err
+		}
+		mc.logger.Debug("analytics_flushed", zap.Int("count", len(events)))
 	}
-	mc.logger.Debug("metrics_flushed", zap.Int("count", len(metrics)))
 	return nil
 }
 
-// RunFlushLoop starts a background goroutine that flushes metrics at
-// regular intervals. Returns when the context is done.
+// RunFlushLoop starts a background goroutine that flushes metrics and
+// analytics events at regular intervals. Returns when the context is done.
 func (mc *MetricsCollector) RunFlushLoop(ctx context.Context, interval time.Duration) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
