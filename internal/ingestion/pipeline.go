@@ -239,3 +239,34 @@ func (p *Pipeline) Stats() PipelineStats {
 	defer p.mu.Unlock()
 	return p.stats
 }
+
+// IndexPriority indexes a single document immediately, bypassing the batch
+// queue. Used for recently uploaded files that need to be searchable within
+// seconds rather than waiting for the next batch flush (SEARCH-6).
+//
+// This forces an ES index refresh on the document, which has a latency cost
+// (~50ms per refresh) but ensures the document is immediately searchable.
+// Should only be used for user-initiated uploads, not bulk connector syncs.
+func (p *Pipeline) IndexPriority(ctx context.Context, doc index.Document) error {
+	start := time.Now()
+	err := p.esClient.BulkIndex(ctx, []index.Document{doc}, true) // refresh=true
+	elapsed := time.Since(start)
+
+	if err != nil {
+		p.logger.Error("priority_index_failed",
+			zap.String("doc_id", doc.ID),
+			zap.Error(err),
+		)
+		return err
+	}
+
+	p.logger.Info("priority_index_complete",
+		zap.String("doc_id", doc.ID),
+		zap.Duration("elapsed", elapsed),
+	)
+
+	p.mu.Lock()
+	p.stats.DocsIndexed++
+	p.mu.Unlock()
+	return nil
+}
