@@ -28,6 +28,7 @@ import (
 
 	"github.com/dash-evals/universal-search/internal/cache"
 	"github.com/dash-evals/universal-search/internal/index"
+	"github.com/dash-evals/universal-search/internal/intent"
 	"github.com/dash-evals/universal-search/internal/ranking"
 )
 
@@ -55,11 +56,14 @@ type Result struct {
 
 // Retriever coordinates fan-out search across Elasticsearch and the vector
 // store, merges results through the hybrid scorer, and manages caching.
+// When a query intent classifier is configured, the retriever dynamically
+// adjusts the hybrid scoring alpha based on the classified intent (SEARCH-2).
 type Retriever struct {
 	esClient     *index.Client
 	vectorSearch VectorSearcher
 	scorer       *ranking.HybridScorer
 	cache        *cache.ResultCache
+	classifier   *intent.Classifier
 	logger       *zap.Logger
 	esTimeout    time.Duration
 	vecTimeout   time.Duration
@@ -86,6 +90,17 @@ func NewRetriever(
 
 // Search executes a hybrid search query and returns ranked results.
 func (r *Retriever) Search(ctx context.Context, query string, orgID string, topK int) ([]Result, error) {
+	// Classify query intent and adjust scoring alpha if a classifier is configured.
+	if r.classifier != nil {
+		classification := r.classifier.Classify(query)
+		r.scorer.SetAlpha(classification.SuggestedAlpha)
+		r.logger.Debug("query_intent_classified",
+			zap.String("intent", classification.Intent.String()),
+			zap.Float64("confidence", classification.Confidence),
+			zap.Float64("alpha", classification.SuggestedAlpha),
+		)
+	}
+
 	cacheKey := cache.MakeKey(query, orgID)
 	if cached, ok := r.cache.Get(cacheKey); ok {
 		r.logger.Debug("cache_hit", zap.String("query", query))
